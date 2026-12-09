@@ -47,7 +47,7 @@ export function validateBudget(value: unknown): Budget {
   for (const x of list('earners')) if (typeof x.id !== 'string' || typeof x.name !== 'string' || !positiveAmount(x.monthlyCents) || typeof x.source !== 'string') throw new Error('An earner in this backup has invalid details.')
   for (const x of list('recurringExpenses')) {
     const expectedMonths = RECURRENCES.find(r => r.value === x.recurrence)?.months
-    if (typeof x.id !== 'string' || typeof x.name !== 'string' || !positiveAmount(x.amountCents) || typeof x.category !== 'string' || expectedMonths === undefined || !Number.isInteger(x.intervalMonths) || Number(x.intervalMonths) < 1 || Number(x.intervalMonths) > 120 || (x.recurrence !== 'custom' && x.intervalMonths !== expectedMonths) || !validDate(x.startDate) || (x.endDate != null && (!validDate(x.endDate) || x.endDate < x.startDate))) throw new Error('A recurring expense in this backup has invalid details.')
+    if (typeof x.id !== 'string' || typeof x.name !== 'string' || !positiveAmount(x.amountCents) || typeof x.category !== 'string' || expectedMonths === undefined || !Number.isInteger(x.intervalMonths) || Number(x.intervalMonths) < 1 || Number(x.intervalMonths) > 120 || (x.recurrence !== 'custom' && x.intervalMonths !== expectedMonths) || !validDate(x.startDate) || (x.endDate != null && (!validDate(x.endDate) || String(x.endDate) < String(x.startDate)))) throw new Error('A recurring expense in this backup has invalid details.')
   }
   for (const x of list('adHocExpenses')) if (typeof x.id !== 'string' || typeof x.name !== 'string' || !positiveAmount(x.amountCents) || typeof x.category !== 'string' || !validDate(x.date)) throw new Error('A one-off expense in this backup has invalid details.')
   for (const x of list('investments')) {
@@ -60,16 +60,20 @@ export function validateBudget(value: unknown): Budget {
 
 const monthIndex = (date: string) => { const [year, month] = date.slice(0, 7).split('-').map(Number); return year * 12 + month - 1 }
 export function occursInMonth(expense: RecurringExpense, year: number, month: number): boolean {
+  return recursInMonth(expense.startDate, expense.intervalMonths, expense.endDate, year, month)
+}
+
+function recursInMonth(startDate: string, intervalMonths: number, endDate: string | undefined, year: number, month: number): boolean {
   const target = year * 12 + month
-  const start = monthIndex(expense.startDate)
-  const end = expense.endDate ? monthIndex(expense.endDate) : Infinity
-  return target >= start && target <= end && (target - start) % expense.intervalMonths === 0
+  const start = monthIndex(startDate)
+  const end = endDate ? monthIndex(endDate) : Infinity
+  return target >= start && target <= end && (target - start) % intervalMonths === 0
 }
 
 export function investmentOccursInMonth(investment: Investment, year: number, month: number): boolean {
   if (!investment.recurrence) return investment.date.slice(0, 7) === `${year}-${String(month + 1).padStart(2, '0')}`
   const intervalMonths = investment.intervalMonths ?? RECURRENCES.find(r => r.value === investment.recurrence)?.months ?? 1
-  return occursInMonth({ ...investment, category: investment.category ?? 'Investment', startDate: investment.date, intervalMonths }, year, month)
+  return recursInMonth(investment.date, intervalMonths, investment.endDate, year, month)
 }
 
 export function summarizeMonth(budget: Budget, year: number, month: number): MonthSummary {

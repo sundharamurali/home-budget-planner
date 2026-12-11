@@ -16,6 +16,7 @@ export type Budget = {
   earners: Earner[]; recurringExpenses: RecurringExpense[]; adHocExpenses: AdHocExpense[]; investments: Investment[]
 }
 export type MonthSummary = { income: number; recurring: number; adHoc: number; investments: number; regular: number; outflows: number; balance: number }
+export type CategoryTotal = { category: string; amountCents: number }
 
 export const CURRENCIES = ['USD', 'EUR', 'GBP', 'INR', 'CAD', 'AUD', 'JPY', 'SGD', 'NZD', 'CHF']
 export const RECURRENCES: { value: Recurrence; label: string; months: number }[] = [
@@ -87,4 +88,15 @@ export function summarizeMonth(budget: Budget, year: number, month: number): Mon
 
 export function summarizeYear(budget: Budget, year: number): MonthSummary[] {
   return Array.from({ length: 12 }, (_, month) => summarizeMonth(budget, year, month))
+}
+
+export function summarizeExpensesByCategory(budget: Budget, year: number, month: number): CategoryTotal[] {
+  const totals = new Map<string, number>()
+  const add = (category: string, cents: number) => {
+    const label = category.trim() || 'Uncategorized'
+    totals.set(label, (totals.get(label) ?? 0) + cents)
+  }
+  for (const expense of budget.recurringExpenses) if (occursInMonth(expense, year, month)) add(expense.category, expense.amountCents)
+  for (const expense of budget.adHocExpenses) if (expense.date.slice(0, 7) === `${year}-${String(month + 1).padStart(2, '0')}`) add(expense.category, expense.amountCents)
+  return [...totals].map(([category, amountCents]) => ({ category, amountCents })).sort((a, b) => b.amountCents - a.amountCents || a.category.localeCompare(b.category))
 }

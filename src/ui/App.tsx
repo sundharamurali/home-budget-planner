@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, BadgeIndianRupee, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, CreditCard, FileSpreadsheet, Home, Landmark, LockKeyhole, Menu, Moon, Pencil, Plus, ShieldCheck, Sun, Trash2, Users, Wallet, X } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, BadgeIndianRupee, CalendarDays, ChartNoAxesCombined, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Cloud, CreditCard, FileSpreadsheet, Home, Landmark, LockKeyhole, Menu, Moon, Pencil, Plus, ShieldCheck, Sun, Trash2, Users, Wallet, X } from 'lucide-react'
 import { CURRENCIES, investmentOccursInMonth, moneyToCents, newBudget, occursInMonth, RECURRENCES, summarizeExpensesByCategory, summarizeMonth, summarizeYear, validateBudget, type AdHocExpense, type Budget, type CategoryTotal, type Earner, type Investment, type MonthSummary, type RecurringExpense } from '../domain/budget'
 import { clearBudget, readBudget, writeBudget } from '../data/localDb'
 import { downloadBackup, exportWorkbook } from '../data/export'
+import { DriveAuthorizationError, DriveConflictError, readDriveBackup, requestDriveAccess, revokeDriveAccess, writeDriveBackup, type DriveBackupReference, type DriveAccess } from '../data/googleDrive'
 
 type Page = 'overview' | 'year' | 'income' | 'recurring' | 'expenses' | 'investments'
 type Kind = 'earner' | 'recurring' | 'expense' | 'investment'
@@ -38,8 +39,15 @@ export default function App() {
   const [importError, setImportError] = useState('')
   const [mobileNav, setMobileNav] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
+  const [driveAccess, setDriveAccess] = useState<DriveAccess | null>(null)
+  const [driveStatus, setDriveStatus] = useState('Google Drive backup is optional and off.')
+  const [driveBusy, setDriveBusy] = useState(false)
   const importRef = useRef<HTMLInputElement>(null)
   const helpTriggerRef = useRef<HTMLButtonElement>(null)
+  const driveBaselineRef = useRef<DriveBackupReference | null>(null)
+  const lastDriveFingerprintRef = useRef('')
+  const driveConflictRef = useRef(false)
+  const driveSyncLockRef = useRef(false)
   const [setupName, setSetupName] = useState('Our household')
   const [setupCurrency, setSetupCurrency] = useState('USD')
 
@@ -59,10 +67,120 @@ export default function App() {
   useEffect(() => {
     if (page === 'year' && yearlyDetailMonth !== null) document.getElementById('year-month-breakout')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }, [page, yearlyDetailMonth])
+  useEffect(() => {
+    if (screen !== 'app' || !budget || !driveAccess || driveBusy || driveConflictRef.current) return
+    const fingerprint = JSON.stringify(budget)
+    if (fingerprint === lastDriveFingerprintRef.current) return
+    const timer = window.setTimeout(() => {
+      if (driveSyncLockRef.current) return
+      driveSyncLockRef.current = true
+      setDriveBusy(true)
+      setDriveStatus('Syncing changes to Google Drive…')
+      writeDriveBackup(driveAccess.accessToken, budget, driveBaselineRef.current).then(reference => {
+        driveBaselineRef.current = reference
+        lastDriveFingerprintRef.current = fingerprint
+        setDriveStatus('Google Drive backup is up to date.')
+      }).catch(error => {
+        lastDriveFingerprintRef.current = fingerprint
+        if (error instanceof DriveAuthorizationError) setDriveAccess(null)
+        if (error instanceof DriveConflictError) driveConflictRef.current = true
+        setDriveStatus(error instanceof Error ? error.message : 'Google Drive sync failed. Your local budget is unchanged.')
+      }).finally(() => { driveSyncLockRef.current = false; setDriveBusy(false) })
+    }, 1500)
+    return () => window.clearTimeout(timer)
+  }, [budget, screen, driveAccess, driveBusy])
 
   const patchBudget = (patch: Partial<Budget>) => setBudget(b => b ? { ...b, ...patch, updatedAt: new Date().toISOString() } : b)
   const openApp = (b: Budget) => { setBudget(b); setScreen('app'); setPage('overview') }
   const createBudget = () => openApp(newBudget(setupName.trim() || 'Our household', setupCurrency))
+  const finishDriveRestore = (cloudBudget: Budget) => {
+    setBudget(cloudBudget); setSavedAt(cloudBudget.updatedAt); setScreen('app'); setPage('overview')
+    lastDriveFingerprintRef.current = JSON.stringify(cloudBudget)
+    driveConflictRef.current = false
+    setDriveStatus('Restored from Google Drive. This device is now up to date.')
+  }
+  const syncWithDrive = async (accessToken: string, localBudget: Budget | null) => {
+    const cloudBackup = await readDriveBackup(accessToken)
+    const localFingerprint = localBudget ? JSON.stringify(localBudget) : ''
+    if (!cloudBackup) {
+      driveBaselineRef.current = null
+      driveConflictRef.current = false
+      if (!localBudget) {
+        setDriveStatus('No Google Drive backup found. Create a budget first, then sync it here.')
+        return
+      }
+      driveBaselineRef.current = await writeDriveBackup(accessToken, localBudget, null)
+      lastDriveFingerprintRef.current = localFingerprint
+      setDriveStatus('Backed up to Google Drive.')
+      return
+    }
+
+    driveBaselineRef.current = cloudBackup.reference
+    const cloudFingerprint = JSON.stringify(cloudBackup.budget)
+    if (!localBudget) {
+      if (window.confirm(`Restore “${cloudBackup.budget.name}” from Google Drive to this device?`)) finishDriveRestore(cloudBackup.budget)
+      else { driveConflictRef.current = true; setDriveStatus('A Drive backup is available. Sync when you are ready to compare copies.') }
+      return
+    }
+    if (localFingerprint === cloudFingerprint) {
+      lastDriveFingerprintRef.current = localFingerprint
+      driveConflictRef.current = false
+      setDriveStatus('Google Drive backup is up to date.')
+      return
+    }
+
+    const localTime = Date.parse(localBudget.updatedAt) || 0
+    const cloudTime = Date.parse(cloudBackup.budget.updatedAt) || Date.parse(cloudBackup.modifiedTime ?? '') || 0
+    if (cloudTime > localTime) {
+      if (window.confirm(`The Google Drive copy of “${cloudBackup.budget.name}” is newer. Restore it to this device? Choose Cancel to keep this device and replace the Drive backup.`)) {
+        finishDriveRestore(cloudBackup.budget)
+      } else {
+        driveBaselineRef.current = await writeDriveBackup(accessToken, localBudget, cloudBackup.reference)
+        lastDriveFingerprintRef.current = localFingerprint
+        driveConflictRef.current = false
+        setDriveStatus('Backed up the current device copy to Google Drive.')
+      }
+      return
+    }
+
+    if (cloudTime < localTime) {
+      if (window.confirm(`This device has a newer copy of “${localBudget.name}”. Replace the Google Drive backup with this copy? Choose Cancel to restore the Drive version.`)) {
+        driveBaselineRef.current = await writeDriveBackup(accessToken, localBudget, cloudBackup.reference)
+        lastDriveFingerprintRef.current = localFingerprint
+        driveConflictRef.current = false
+        setDriveStatus('Backed up the current device copy to Google Drive.')
+      } else finishDriveRestore(cloudBackup.budget)
+      return
+    }
+
+    if (window.confirm('The copies in this browser and Google Drive differ. Choose OK to restore Drive, or Cancel to keep this device copy and replace the Drive backup.')) {
+      finishDriveRestore(cloudBackup.budget)
+    } else {
+      driveBaselineRef.current = await writeDriveBackup(accessToken, localBudget, cloudBackup.reference)
+      lastDriveFingerprintRef.current = localFingerprint
+      driveConflictRef.current = false
+      setDriveStatus('Backed up the current device copy to Google Drive.')
+    }
+  }
+  const handleDriveSync = async () => {
+    if (driveBusy) return
+    setDriveBusy(true)
+    setDriveStatus(driveAccess ? 'Checking Google Drive backup…' : 'Connecting to Google Drive…')
+    try {
+      const access = driveAccess && driveAccess.expiresAt > Date.now() + 30_000 ? driveAccess : await requestDriveAccess()
+      setDriveAccess(access)
+      await syncWithDrive(access.accessToken, budget)
+    } catch (error) {
+      if (error instanceof DriveAuthorizationError) setDriveAccess(null)
+      if (error instanceof DriveConflictError) driveConflictRef.current = true
+      setDriveStatus(error instanceof Error ? error.message : 'Google Drive sync failed. Your local budget is unchanged.')
+    } finally { setDriveBusy(false) }
+  }
+  const disconnectDrive = () => {
+    if (driveAccess) revokeDriveAccess(driveAccess.accessToken)
+    setDriveAccess(null); driveBaselineRef.current = null; lastDriveFingerprintRef.current = ''; driveConflictRef.current = false
+    setDriveStatus('Disconnected. The backup remains in Google Drive.')
+  }
   const importFile = async (file?: File) => {
     if (!file) return
     try {
@@ -82,8 +200,8 @@ export default function App() {
   }
 
   if (screen === 'loading') return <div className="loading-screen"><div className="brand-mark"><Wallet size={21} /></div><span>Opening your budget…</span></div>
-  if (screen === 'welcome' && budget) return <div className="welcome-screen"><ThemeToggle theme={theme} onToggle={toggleTheme} className="welcome-theme" /><div className="welcome-card"><div className="brand-mark"><Wallet size={23} /></div><span className="eyebrow">YOUR PRIVATE HOME BUDGET</span><h1>Welcome back.</h1><p className="welcome-copy">A budget for <strong>{budget.name}</strong> is saved on this device.</p><div className="saved-note"><Check size={16} /> Last saved {savedAt ? new Date(savedAt).toLocaleString() : 'on this device'}</div><button className="button primary full" onClick={() => openApp(budget)}>Resume this budget <ChevronRight size={17} /></button><div className="welcome-actions"><button className="button secondary" onClick={() => importRef.current?.click()}><ArrowUpFromLine size={16} /> Import backup</button><button className="button text-button" onClick={() => { if (window.confirm('Create a new budget? This replaces the saved budget on this device. Download a backup first if you may need the current one.')) { setSetupName('Our household'); setScreen('setup') } }}>Start a new budget</button></div>{importError && <p className="error-text">{importError}</p>}<PrivacyNote /></div><input ref={importRef} className="hidden" type="file" accept="application/json,.json" onChange={e => importFile(e.target.files?.[0])} /></div>
-  if (screen === 'setup') return <div className="welcome-screen"><ThemeToggle theme={theme} onToggle={toggleTheme} className="welcome-theme" /><div className="welcome-card setup-card"><div className="brand-mark"><Wallet size={23} /></div><span className="eyebrow">A CLEARER VIEW OF HOME</span><h1>Make room for what matters.</h1><p className="welcome-copy">A private place to plan your household money. Your budget stays in this browser.</p><label className="field-label">Budget name<input value={setupName} onChange={e => setSetupName(e.target.value)} placeholder="Our household" /></label><label className="field-label">Currency<select value={setupCurrency} onChange={e => setSetupCurrency(e.target.value)}>{CURRENCIES.map(c => <option key={c} value={c}>{c} — {new Intl.DisplayNames(undefined, { type: 'currency' }).of(c)}</option>)}</select></label><button className="button primary full setup-create" onClick={createBudget}>Create my budget <ChevronRight size={17} /></button><button className="text-button setup-import" onClick={() => importRef.current?.click()}><ArrowUpFromLine size={15} /> Restore a budget from backup</button>{importError && <p className="error-text">{importError}</p>}{saveError && <p className="error-text">{saveError}</p>}<PrivacyNote /><input ref={importRef} className="hidden" type="file" accept="application/json,.json" onChange={e => importFile(e.target.files?.[0])} /></div></div>
+  if (screen === 'welcome' && budget) return <div className="welcome-screen"><ThemeToggle theme={theme} onToggle={toggleTheme} className="welcome-theme" /><div className="welcome-card"><div className="brand-mark"><Wallet size={23} /></div><span className="eyebrow">YOUR PRIVATE HOME BUDGET</span><h1>Welcome back.</h1><p className="welcome-copy">A budget for <strong>{budget.name}</strong> is saved on this device.</p><div className="saved-note"><Check size={16} /> Last saved {savedAt ? new Date(savedAt).toLocaleString() : 'on this device'}</div><button className="button primary full" onClick={() => openApp(budget)}>Resume this budget <ChevronRight size={17} /></button><div className="welcome-actions"><button className="button secondary" onClick={() => importRef.current?.click()}><ArrowUpFromLine size={16} /> Import backup</button><button className="button text-button" onClick={() => { if (window.confirm('Create a new budget? This replaces the saved budget on this device. Download a backup first if you may need the current one.')) { setSetupName('Our household'); setScreen('setup') } }}>Start a new budget</button></div>{importError && <p className="error-text">{importError}</p>}<DriveBackupPanel status={driveStatus} busy={driveBusy} connected={Boolean(driveAccess)} onSync={handleDriveSync} onDisconnect={disconnectDrive} /><PrivacyNote /></div><input ref={importRef} className="hidden" type="file" accept="application/json,.json" onChange={e => importFile(e.target.files?.[0])} /></div>
+  if (screen === 'setup') return <div className="welcome-screen"><ThemeToggle theme={theme} onToggle={toggleTheme} className="welcome-theme" /><div className="welcome-card setup-card"><div className="brand-mark"><Wallet size={23} /></div><span className="eyebrow">A CLEARER VIEW OF HOME</span><h1>Make room for what matters.</h1><p className="welcome-copy">A private place to plan your household money. Your budget stays in this browser.</p><label className="field-label">Budget name<input value={setupName} onChange={e => setSetupName(e.target.value)} placeholder="Our household" /></label><label className="field-label">Currency<select value={setupCurrency} onChange={e => setSetupCurrency(e.target.value)}>{CURRENCIES.map(c => <option key={c} value={c}>{c} — {new Intl.DisplayNames(undefined, { type: 'currency' }).of(c)}</option>)}</select></label><button className="button primary full setup-create" onClick={createBudget}>Create my budget <ChevronRight size={17} /></button><button className="text-button setup-import" onClick={() => importRef.current?.click()}><ArrowUpFromLine size={15} /> Restore a budget from backup</button><DriveBackupPanel status={driveStatus} busy={driveBusy} connected={Boolean(driveAccess)} onSync={handleDriveSync} onDisconnect={disconnectDrive} />{importError && <p className="error-text">{importError}</p>}{saveError && <p className="error-text">{saveError}</p>}<PrivacyNote /><input ref={importRef} className="hidden" type="file" accept="application/json,.json" onChange={e => importFile(e.target.files?.[0])} /></div></div>
 
   if (!budget) return null
   const [year, month] = selectedMonth.split('-').map(Number)
@@ -100,7 +218,7 @@ export default function App() {
   const listPage = page === 'income' || page === 'recurring' || page === 'expenses' || page === 'investments'
 
   return <div className="app-shell">
-    <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}><div className="sidebar-brand"><div className="brand-mark"><Wallet size={20} /></div><div><strong>Home Budget</strong><span>Plan today. Feel prepared.</span></div><button className="icon-button mobile-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button></div><div className="household-chip"><div className="household-avatar">{budget.name.slice(0, 1).toUpperCase()}</div><div className="truncate"><strong>{budget.name}</strong><span>{budget.currency} budget</span></div><ChevronDown size={15} /></div><div className="nav-caption">YOUR BUDGET</div><nav>{nav.map(item => { const Icon = item.icon; return <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => changePage(item.id)}><Icon size={18} strokeWidth={1.8} /><span>{item.label}</span>{page === item.id && <span className="active-dot" />}</button> })}</nav><div className="sidebar-bottom"><div className="privacy-card"><LockKeyhole size={17} /><div><strong>Private by default</strong><span>Your budget is saved only in this browser.</span></div></div><div className="sidebar-links"><button onClick={() => downloadBackup(budget)}><ArrowDownToLine size={16} /> Download backup</button><button onClick={() => importRef.current?.click()}><ArrowUpFromLine size={16} /> Import backup</button></div><div className="storage-status"><span className={`status-dot ${saveStatus}`} />{saveStatus === 'saving' ? 'Saving changes…' : saveStatus === 'saved' ? 'Saved locally' : saveStatus === 'error' ? 'Unable to save' : 'Connecting…'}{saveStatus === 'error' && <span className="status-detail">{saveError}</span>}</div></div></aside>
+    <aside className={`sidebar ${mobileNav ? 'sidebar-open' : ''}`}><div className="sidebar-brand"><div className="brand-mark"><Wallet size={20} /></div><div><strong>Home Budget</strong><span>Plan today. Feel prepared.</span></div><button className="icon-button mobile-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button></div><div className="household-chip"><div className="household-avatar">{budget.name.slice(0, 1).toUpperCase()}</div><div className="truncate"><strong>{budget.name}</strong><span>{budget.currency} budget</span></div><ChevronDown size={15} /></div><div className="nav-caption">YOUR BUDGET</div><nav>{nav.map(item => { const Icon = item.icon; return <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => changePage(item.id)}><Icon size={18} strokeWidth={1.8} /><span>{item.label}</span>{page === item.id && <span className="active-dot" />}</button> })}</nav><div className="sidebar-bottom"><div className="privacy-card"><LockKeyhole size={17} /><div><strong>Private by default</strong><span>Saved here; Drive backup is optional.</span></div></div><div className="sidebar-links"><button onClick={() => downloadBackup(budget)}><ArrowDownToLine size={16} /> Download backup</button><button onClick={() => importRef.current?.click()}><ArrowUpFromLine size={16} /> Import backup</button></div><DriveBackupPanel status={driveStatus} busy={driveBusy} connected={Boolean(driveAccess)} onSync={handleDriveSync} onDisconnect={disconnectDrive} compact /><div className="storage-status"><span className={`status-dot ${saveStatus}`} />{saveStatus === 'saving' ? 'Saving changes…' : saveStatus === 'saved' ? 'Saved locally' : saveStatus === 'error' ? 'Unable to save' : 'Connecting…'}{saveStatus === 'error' && <span className="status-detail">{saveError}</span>}</div></div></aside>
     {mobileNav && <button className="scrim" onClick={() => setMobileNav(false)} aria-label="Close menu" />}
     <main className="main-area"><header className="topbar"><button className="icon-button mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={20} /></button><div className="breadcrumbs"><span>My budget</span><span className="crumb-slash">/</span><strong>{pageTitle}</strong></div><div className="top-actions"><div className="save-label"><span className={`status-dot ${saveStatus}`} />{saveStatus === 'saved' ? 'Saved locally' : saveStatus === 'saving' ? 'Saving…' : saveStatus === 'error' ? 'Save issue' : 'Loading'}</div><button className="button secondary export-top" onClick={() => exportWorkbook(budget, year)}><FileSpreadsheet size={16} /> Export Excel</button><ThemeToggle theme={theme} onToggle={toggleTheme} /><button ref={helpTriggerRef} className="icon-button help-button" onClick={() => setHelpOpen(true)} aria-label="Open app guide" title="Help and app guide"><CircleHelp size={18} /></button></div></header>
       <div className="page-content"><div className="page-heading"><div><span className="eyebrow">{page === 'overview' ? 'YOUR HOUSEHOLD AT A GLANCE' : page === 'year' ? 'PLAN AHEAD WITH CONFIDENCE' : 'MANAGE YOUR BUDGET'}</span><h1>{page === 'overview' ? 'Good money habits start here.' : pageTitle}</h1><p>{page === 'overview' ? 'A thoughtful look at your household finances.' : page === 'year' ? `Your household plan for ${year}.` : page === 'income' ? 'The people and income supporting your household.' : page === 'recurring' ? 'Keep predictable bills in view, month after month.' : page === 'expenses' ? 'Track the little and unexpected things, too.' : 'Money set aside for future you.'}</p></div><div className="heading-actions"><button className="button secondary backup-button" onClick={() => downloadBackup(budget)}><ArrowDownToLine size={16} /> Backup</button>{listPage && <button className="button primary" onClick={() => openAdd(addKind)}><Plus size={17} />{addButtonText}</button>}</div></div>
@@ -109,7 +227,7 @@ export default function App() {
         {page === 'year' && <section className="panel yearly-panel"><div className="panel-heading"><div><h2>Yearly breakdown</h2><p>Income, regular spending, investments and balance by month</p></div><div className="year-stepper"><button className="icon-button" onClick={() => setSelectedMonth(`${year - 1}-${String(month).padStart(2, '0')}`)} aria-label="Previous year"><ChevronLeft size={17} /></button><strong>{year}</strong><button className="icon-button" onClick={() => setSelectedMonth(`${year + 1}-${String(month).padStart(2, '0')}`)} aria-label="Next year"><ChevronRight size={17} /></button></div></div><div className="table-scroll"><table className="budget-table yearly-table"><thead><tr><th>Month</th><th>Income</th><th>Recurring</th><th>One-off</th><th>Regular total</th><th>Investments</th><th>Remaining</th></tr></thead><tbody>{yearSummary.map((s, i) => <tr key={i}><td><button className={yearlyDetailMonth === i ? "month-drilldown selected" : "month-drilldown"} aria-expanded={yearlyDetailMonth === i} aria-controls="year-month-breakout" aria-label={"Show " + new Date(year, i, 1).toLocaleString(undefined, { month: "long" }) + " spending breakdown"} onClick={() => selectYearMonth(i)}>{new Date(year, i, 1).toLocaleString(undefined, { month: "long" })}</button></td><td>{money(s.income, budget.currency)}</td><td>{money(s.recurring, budget.currency)}</td><td>{money(s.adHoc, budget.currency)}</td><td>{money(s.regular, budget.currency)}</td><td className="investment-text">{money(s.investments, budget.currency)}</td><td className={s.balance < 0 ? 'negative' : 'balance-cell'}>{money(s.balance, budget.currency)}</td></tr>)}</tbody><tfoot><tr><td>Year total</td>{['income', 'recurring', 'adHoc', 'regular', 'investments', 'balance'].map(k => <td key={k}>{money(yearSummary.reduce((n, s) => n + s[k as keyof typeof s], 0), budget.currency)}</td>)}</tr></tfoot></table></div></section>}
         {page === 'year' && yearlyDetailMonth !== null && <YearMonthBreakout budget={budget} year={year} month={yearlyDetailMonth} onClose={() => setYearlyDetailMonth(null)} />}
         {listPage && <ListView page={page} budget={budget} month={selectedMonth} onEdit={(kind, item) => setModal({ kind, item })} onDelete={deleteRow} onAdd={() => openAdd(addKind)} />}
-        <footer className="page-footer"><ShieldCheck size={15} /><span>Your budget is stored locally in this browser. Browser data can be cleared or lost with your device, so keep a backup somewhere safe.</span><button onClick={() => downloadBackup(budget)}>Download a backup</button></footer>
+        <footer className="page-footer"><ShieldCheck size={15} /><span>Your budget is stored locally. Connect Google Drive for an optional backup. Browser data can be cleared or lost with your device.</span><button onClick={() => downloadBackup(budget)}>Download a backup</button></footer>
       </div>
     </main>
     {modal && <ItemModal kind={modal.kind} item={modal.item} budget={budget} onClose={() => setModal(null)} onSave={item => { const key = modal.kind === 'earner' ? 'earners' : modal.kind === 'recurring' ? 'recurringExpenses' : modal.kind === 'expense' ? 'adHocExpenses' : 'investments'; const arr = budget[key] as Row[]; const next = modal.item ? arr.map(x => x.id === item.id ? item : x) : [...arr, item]; patchBudget({ [key]: next } as Partial<Budget>); setModal(null) }} />}
@@ -118,8 +236,15 @@ export default function App() {
   </div>
 }
 
-function PrivacyNote() { return <div className="privacy-note"><LockKeyhole size={16} /><span><strong>Private by design.</strong> Your budget stays in this browser. Export a backup to keep a copy; browser data can be cleared or lost with your device.</span></div> }
+function PrivacyNote() { return <div className="privacy-note"><LockKeyhole size={16} /><span><strong>Private by default.</strong> Your budget is saved in this browser. If you connect Google Drive, a copy is saved in your Drive; the app does not store your budget on its server.</span></div> }
 function ThemeToggle({ theme, onToggle, className = '' }: { theme: 'light' | 'dark'; onToggle: () => void; className?: string }) { const label = theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'; return <button className={`icon-button theme-toggle ${className}`} onClick={onToggle} aria-label={label} title={label}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button> }
+function DriveBackupPanel({ status, busy, connected, onSync, onDisconnect, compact = false }: { status: string; busy: boolean; connected: boolean; onSync: () => void; onDisconnect: () => void; compact?: boolean }) {
+  return <section className={`drive-backup-panel ${compact ? 'compact' : ''}`} aria-label="Google Drive backup">
+    <div className="drive-backup-heading"><Cloud size={16} /><strong>Google Drive</strong><span>{connected ? 'Connected this session' : 'Optional backup'}</span></div>
+    <p aria-live="polite">{status}</p>
+    <div className="drive-backup-actions"><button className="drive-sync-button" onClick={onSync} disabled={busy}>{busy ? 'Syncing…' : connected ? 'Sync now' : 'Connect & sync'}</button>{connected && <button className="drive-disconnect-button" onClick={onDisconnect} disabled={busy}>Disconnect</button>}</div>
+  </section>
+}
 function HelpDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
@@ -138,9 +263,9 @@ function HelpDialog({ onClose }: { onClose: () => void }) {
           <section className="help-section"><span className="help-number">03</span><div><h3>Plan investments</h3><p>Add a one-time contribution or set an investment to recur, such as a monthly SIP or insurance contribution. Recurring contributions are included in the months they’re scheduled.</p></div></section>
           <section className="help-section"><span className="help-number">04</span><div><h3>Review your overview</h3><p>Use the month controls to move between months. The overview shows income, regular spending, investments, and remaining balance, plus monthly spending trends, highest and lowest spend months, and category totals.</p></div></section>
           <section className="help-section"><span className="help-number">05</span><div><h3>Explore the yearly plan</h3><p>Open <strong>Yearly plan</strong> to compare monthly totals. Select a month name to see that month’s income, expenses, investments, and category breakdown.</p></div></section>
-          <section className="help-section"><span className="help-number">06</span><div><h3>Keep a backup</h3><p>Use <strong>Backup</strong> or <strong>Download backup</strong> to save a restorable copy. <strong>Export Excel</strong> creates a spreadsheet for the selected year. Use <strong>Import backup</strong> to restore a JSON backup; restoring replaces the budget saved in this browser.</p></div></section>
+          <section className="help-section"><span className="help-number">06</span><div><h3>Keep a backup</h3><p>Use <strong>Backup</strong> or <strong>Download backup</strong> to save a restorable copy. Connect Google Drive for an optional backup in your account. <strong>Export Excel</strong> creates a spreadsheet for the selected year. Use <strong>Import backup</strong> to restore a JSON backup.</p></div></section>
         </div>
-        <div className="help-privacy"><LockKeyhole size={17} /><p><strong>Your data stays on this device.</strong> This app stores your budget in this browser and does not sync it to an account. Browser data can be cleared or lost with the device, so keep a backup somewhere safe.</p></div>
+        <div className="help-privacy"><LockKeyhole size={17} /><p><strong>Your budget stays local unless you connect Drive.</strong> If enabled, a backup is uploaded to your Google Drive. The app does not store the budget on its server. Browser data can still be cleared or lost with the device.</p></div>
       </div>
       <div className="help-footer"><span>Tip: use the sun/moon button to switch between light and dark mode.</span><button className="button primary" onClick={onClose}>Got it</button></div>
     </section>

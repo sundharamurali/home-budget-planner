@@ -160,3 +160,9 @@
 :root[data-theme="dark"] .drive-backup-heading span,:root[data-theme="dark"] .drive-backup-panel p,:root[data-theme="dark"] .drive-disconnect-button{color:#9aa89c}
 :root[data-theme="dark"] .drive-backup-panel.compact{border-top-color:#303a32}
 @media(max-width:760px){.sidebar{overflow-y:auto}.drive-backup-panel.compact{margin-top:5px}.drive-backup-panel.compact p{max-width:195px}}
+.privacy-toggle{color:#65806d}
+.privacy-toggle:hover{background:#edf4ee;color:#326148}
+.financials-hidden-note{min-height:220px;display:flex;align-items:center;justify-content:center;gap:8px;color:#8a968c;font-size:12px}
+:root[data-theme="dark"] .privacy-toggle{color:#b4c8b8}
+:root[data-theme="dark"] .privacy-toggle:hover{background:#303a32;color:#d2ded4}
+:root[data-theme="dark"] .financials-hidden-note{color:#9aa89c}

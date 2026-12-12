@@ -236,7 +236,7 @@ export default function App() {
   </div>
 }
 
-function PrivacyNote() { return <div className="privacy-note"><LockKeyhole size={16} /><span><strong>Private by default.</strong> Your budget is saved in this browser. If you connect Google Drive, a copy is saved in your Drive; the app does not store your budget on its server.</span></div> }
+function PrivacyNote() { return <div className="privacy-note"><LockKeyhole size={16} /><span><strong>Private by default.</strong> Your budget is saved in this browser. If you connect Google Drive, a copy is saved in your Drive; the app does not store your budget on its server. <a href="/privacy.html">Read the privacy policy</a>.</span></div> }
 function ThemeToggle({ theme, onToggle, className = '' }: { theme: 'light' | 'dark'; onToggle: () => void; className?: string }) { const label = theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'; return <button className={`icon-button theme-toggle ${className}`} onClick={onToggle} aria-label={label} title={label}>{theme === 'light' ? <Moon size={17} /> : <Sun size={17} />}</button> }
 function DriveBackupPanel({ status, busy, connected, onSync, onDisconnect, compact = false }: { status: string; busy: boolean; connected: boolean; onSync: () => void; onDisconnect: () => void; compact?: boolean }) {
   return <section className={`drive-backup-panel ${compact ? 'compact' : ''}`} aria-label="Google Drive backup">

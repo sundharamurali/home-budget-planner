@@ -21,9 +21,23 @@ const nav = [
 ] as const
 
 function money(cents: number, currency: string, masked = false) {
-  if (masked) return MASKED_AMOUNT
-  try { return new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 2 }).format(cents / 100) }
-  catch { return `${currency} ${(cents / 100).toFixed(2)}` }
+  try {
+    const formatter = new Intl.NumberFormat(undefined, { style: 'currency', currency, maximumFractionDigits: 2 })
+    if (masked) {
+      let amountAdded = false
+      return formatter.formatToParts(0).map(part => {
+        if (part.type === 'integer') {
+          if (amountAdded) return ''
+          amountAdded = true
+          return MASKED_AMOUNT
+        }
+        if (part.type === 'group' || part.type === 'decimal' || part.type === 'fraction') return ''
+        return part.value
+      }).join('')
+    }
+    return formatter.format(cents / 100)
+  }
+  catch { return masked ? `${currency} ${MASKED_AMOUNT}` : `${currency} ${(cents / 100).toFixed(2)}` }
 }
 function monthName(ym: string, options: Intl.DateTimeFormatOptions = { month: 'long', year: 'numeric' }) { return new Date(`${ym}-02T12:00:00`).toLocaleDateString(undefined, options) }
 function displayDate(value: string) { const date = new Date(`${value}T12:00:00`); return Number.isNaN(date.getTime()) ? value : date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) }
